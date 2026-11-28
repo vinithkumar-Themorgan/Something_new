@@ -14,6 +14,7 @@ intrinsics_run2.json (used by match_virtual_camera.py), and catch_x.xml with mes
 Always use a hardware E-stop.
 """
 from collections import deque
+import random
 from pathlib import Path
 import queue, threading, time, traceback, tkinter as tk
 from tkinter import ttk, messagebox
@@ -54,6 +55,7 @@ FLOOR_Z_M = 0.755 + 0.0889           # bucket floor (carriage z + catcher bottom
 BUCKET_X_HOME_M = -0.219
 BUCKET_RIM_Z_M = 0.755 + 0.1901
 LAUNCH_POS_M = (0.0, 0.6, 1.1)
+CATCH_REACH_MM = 110.0                 # the catcher can move at most this far during a throw (mm, from its current position)
 THROW_MIN_T, THROW_MAX_T = 0.3, 3.0
 SIDE_OFFSET_M = 1.00                # launch: ball starts this far to the LEFT of the bucket, outside the frame
 # ---- Catcher contour (drawn from marker 42) ----
@@ -62,6 +64,7 @@ CATCHER_WIDTH_MM = 173.0                  # opening width, across the rail (y)
 CATCHER_HEIGHT_MM = 101.0                 # rim above the floor
 CATCHER_OFFSET_MM = (0.0, -89.6, -50.0)   # box bottom centre relative to marker 42 centre (x along rail, y across, z up)
 CATCHER_CONTOUR_COLOR = (255, 255, 0)     # BGR: cyan
+BALL_BOX_SCALE = 2.0                   # size of the square around the ball (1.0 = the ball's own size)
 BALL_RADIUS_M = 0.020              # ping-pong ball radius (40 mm ball)
 TRAIL_SUBSTEPS = 4                  # dots drawn between recorded ball positions (denser dotted line)
 TRAIL_S = 0.5                       # the orange line behind the ball shows this many seconds of flight
@@ -191,7 +194,7 @@ def draw_ball_box(img, lp, p3d, color=(0, 255, 255), thickness=2):
         return
     pix, _ = cv2.projectPoints(p3d.reshape(1, 1, 3), lp.rvec, lp.tvec, lp.K, lp.dist)
     x, y = pix.ravel()
-    half = max(4.0, float(lp.K[0, 0]) * BALL_RADIUS_M / depth)
+    half = max(6.0, BALL_BOX_SCALE * float(lp.K[0, 0]) * BALL_RADIUS_M / depth)
     cv2.rectangle(img, (int(round(x - half)), int(round(y - half))),
                   (int(round(x + half)), int(round(y + half))), color, thickness)
 
@@ -563,6 +566,9 @@ class App:
         self.goto_text = tk.StringVar(value='Target: none')
         self.throw_T = tk.StringVar(value='0.6')
         self.prepos = tk.BooleanVar(value=False)      # True: move the catcher first, then launch
+        self.trials = tk.StringVar(value='10')
+        self.auto = None                               # state of a random run
+        self.auto_text = tk.StringVar(value='Random run: idle')
         self.throw_x = tk.StringVar(value='216')
         self.throw_text = tk.StringVar(value='Throw: none')
         self.position = tk.StringVar(value='Unknown'); self.speed = tk.StringVar(value='0')
@@ -603,6 +609,10 @@ class App:
         ttk.Entry(throw, textvariable=self.throw_x, width=6).pack(side='left', padx=4)
         ttk.Button(throw, text='THROW', command=self.throw_ball).pack(side='left', padx=8)
         ttk.Checkbutton(throw, text='Move catcher before launch', variable=self.prepos).pack(side='left', padx=8)
+        ttk.Label(throw, text='Trials:').pack(side='left', padx=(12, 0))
+        ttk.Entry(throw, textvariable=self.trials, width=5).pack(side='left', padx=4)
+        ttk.Button(throw, text='RANDOM THROWS', command=self.start_random_throws).pack(side='left', padx=6)
+        ttk.Label(throw, textvariable=self.auto_text, font=('Segoe UI', 10, 'bold')).pack(side='left', padx=12)
         ttk.Label(throw, textvariable=self.throw_text, font=('Segoe UI', 10, 'bold')).pack(side='left', padx=12)
 
         settings = ttk.Frame(root, padding=8); settings.pack(fill='x')
@@ -651,6 +661,9 @@ class App:
     def send(self, cmd):
         if not self.link.send(cmd): self.last_msg.set('Serial not connected')
     def stop_all(self):
+        if self.auto is not None:
+            self.auto = None
+            self.auto_text.set('Random run stopped by user')
         self.clear_goto('Stopped by user')
         self.send('STOP')
     def move(self, direction):
@@ -730,15 +743,19 @@ class App:
             landing_mm = float(self.throw_x.get()); assert 0.0 <= landing_mm <= TRAVEL_MM
         except (ValueError, AssertionError):
             messagebox.showerror('Throw', f'Flight time {THROW_MIN_T}..{THROW_MAX_T} s, landing 0..{TRAVEL_MM:.0f} mm'); return
+        err = self._launch(T, landing_mm)
+        if err:
+            messagebox.showwarning('Throw', err)
+
+    def _launch(self, T, landing_mm):
+        """Launch one throw. Returns None on success, or a message explaining why it was refused."""
         t = self.telemetry
-        if not t: messagebox.showwarning('Controller', 'Connect the ESP32 first (no telemetry yet)'); return
-        if self.cal_state: messagebox.showwarning('Busy', 'Calibration is running'); return
+        if not t: return 'Connect the ESP32 first (no telemetry yet)'
+        if self.cal_state: return 'Calibration is running'
         if t.get('running') or self.goto_pulses is not None or self.shot is not None:
-            messagebox.showwarning('Busy', 'Motor is moving or a throw is in flight'); return
-        if t.get('estop') or t.get('swstop'):
-            messagebox.showwarning('E-stop', 'Clear the E-stop first'); return
-        if not t.get('known'):
-            messagebox.showwarning('Not homed', 'Position unknown. Run HOME then END first.'); return
+            return 'Motor is moving or a throw is in flight'
+        if t.get('estop') or t.get('swstop'): return 'Clear the E-stop first'
+        if not t.get('known'): return 'Position unknown. Run HOME then END first.'
 
         xL = BUCKET_X_HOME_M + landing_mm / 1000.0
         # Side launch: starts SIDE_OFFSET_M beside the bucket, SIDE_HEIGHT_ABOVE_RIM_M above the rim
@@ -746,9 +763,17 @@ class App:
         p0 = np.array([xL + SIDE_OFFSET_M, 0.0, z0], dtype=float)
         v0 = np.array([-SIDE_OFFSET_M / T, 0.0, (BUCKET_RIM_Z_M - z0 + 0.5 * GRAVITY * T * T) / T])
 
-        # The ball is launched now and flies with physics for T seconds; the catcher moves at the same time
+        # Reach check: the catcher must be able to get from where it is now to the landing point
         target_pulses = round(landing_mm * FULL_PULSES / TRAVEL_MM)
         delta = t['pulses'] - target_pulses
+        current_mm = t['pulses'] * TRAVEL_MM / FULL_PULSES
+        dist = abs(landing_mm - current_mm)
+        if dist > CATCH_REACH_MM:
+            return (f'The catcher is at {current_mm:.0f} mm. Landing {landing_mm:.0f} mm is {dist:.0f} mm away, '
+                    f'but the catcher can cover about {CATCH_REACH_MM:.0f} mm in a throw.\n'
+                    f'Choose a landing between {max(0.0, current_mm - CATCH_REACH_MM):.0f} and '
+                    f'{min(TRAVEL_MM, current_mm + CATCH_REACH_MM):.0f} mm.')
+
         steps = abs(delta)
         est = estimate_travel_time(steps, t.get('freq', 3000)) if steps > 2 else 0.0
         if steps > 2:
@@ -762,6 +787,60 @@ class App:
         verdict = 'catcher can arrive in time' if est <= T else f'catcher needs ~{est:.2f} s, may be late'
         self.throw_text.set(f'Flying: {T:.2f} s, {SIDE_OFFSET_M*100:.0f} cm side launch; {verdict}')
         self.last_msg.set(f'Thrown: landing {landing_mm:.1f} mm, flight {T:.2f} s, catcher {verdict}')
+        return None
+
+    def start_random_throws(self):
+        """Run N throws, each landing within the catcher's reach of where the catcher is at that moment."""
+        try:
+            n = int(self.trials.get()); assert 1 <= n <= 500
+        except (ValueError, AssertionError):
+            messagebox.showerror('Trials', 'Enter a number of trials from 1 to 500'); return
+        if self.auto is not None:
+            messagebox.showwarning('Random throws', 'A random run is already in progress'); return
+        try:
+            T = float(self.throw_T.get()); assert THROW_MIN_T <= T <= THROW_MAX_T
+        except (ValueError, AssertionError):
+            messagebox.showerror('Throw', f'Flight time {THROW_MIN_T}..{THROW_MAX_T} s'); return
+        self.auto = dict(left=n, total=n, T=T, caught=0, missed=0)
+        self.auto_text.set(f'Random run: 0/{n} done')
+        self._auto_next()
+
+    def _auto_next(self):
+        if self.auto is None:
+            return
+        a = self.auto
+        if a['left'] <= 0:
+            self.auto_text.set(f"Random run finished: {a['caught']}/{a['total']} caught, {a['missed']} missed")
+            self.auto = None
+            return
+        t = self.telemetry
+        if self.shot is not None or (t and t.get('running')) or self.goto_pulses is not None:
+            self.root.after(200, self._auto_next)          # wait until the previous throw has finished
+            return
+        if not t or not t.get('known'):
+            self.auto_text.set('Random run stopped: position not known (run HOME then END)')
+            self.auto = None
+            return
+        current_mm = t['pulses'] * TRAVEL_MM / FULL_PULSES
+        landing = random.uniform(max(0.0, current_mm - CATCH_REACH_MM), min(TRAVEL_MM, current_mm + CATCH_REACH_MM))
+        err = self._launch(a['T'], landing)
+        if err:
+            self.auto_text.set(f'Random run stopped: {err}')
+            self.auto = None
+            return
+        a['left'] -= 1
+
+    def _auto_result(self, caught):
+        if self.auto is None:
+            return
+        a = self.auto
+        if caught:
+            a['caught'] += 1
+        else:
+            a['missed'] += 1
+        done = a['total'] - a['left']
+        self.auto_text.set(f"Random run: {done}/{a['total']} done, {a['caught']} caught, {a['missed']} missed")
+        self.root.after(1000, self._auto_next)             # short pause, then the next throw
 
     def evaluate_shot(self):
         """Judge the catch at impact time. Uses the camera carriage position if available, else the board's."""
@@ -799,6 +878,7 @@ class App:
             text += f'  [board {pulse_mm:.1f} mm, camera {cam_mm:.1f} mm]'
         self.throw_text.set(text)
         self.last_msg.set(text)
+        self._auto_result(ok)
 
     def start_vision(self):
         if self.vision or (self.vision_thread and self.vision_thread.is_alive()):
