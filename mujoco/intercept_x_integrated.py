@@ -15,6 +15,7 @@ Always use a hardware E-stop.
 """
 from collections import deque
 import random
+import math
 from pathlib import Path
 import queue, threading, time, traceback, tkinter as tk
 from tkinter import ttk, messagebox
@@ -64,6 +65,9 @@ CATCHER_WIDTH_MM = 173.0                  # opening width, across the rail (y)
 CATCHER_HEIGHT_MM = 101.0                 # rim above the floor
 CATCHER_OFFSET_MM = (0.0, -89.6, -50.0)   # box bottom centre relative to marker 42 centre (x along rail, y across, z up)
 CATCHER_CONTOUR_COLOR = (255, 255, 0)     # BGR: cyan
+ZONE_HALF_MM = CATCHER_LENGTH_MM / 2.0 + 20.0   # ball centre within this of the bucket centre touches the catcher (85 + 20 mm)
+LATENCY_SD_S = 0.03                              # assumed timing uncertainty of the catch command (s); not measured
+XLSX_PATH = ROOT / 'throw_log.xlsx'              # rewritten after every throw
 BALL_BOX_SCALE = 2.0                   # size of the square around the ball (1.0 = the ball's own size)
 BALL_RADIUS_M = 0.020              # ping-pong ball radius (40 mm ball)
 TRAIL_SUBSTEPS = 4                  # dots drawn between recorded ball positions (denser dotted line)
@@ -71,6 +75,8 @@ TRAIL_S = 0.5                       # the orange line behind the ball shows this
 SIDE_HEIGHT_ABOVE_RIM_M = 0.10      # ... and this far above the rim
 LAUNCH_MARGIN_S = 0.3               # extra wait after the catcher should be in place
 SHOT_TAIL_S = 0.3                    # keep the ball drawn briefly after impact
+AUTO_PAUSE_MS = 300                  # random runs: pause between one throw and the next (ms). Lower = faster
+AUTO_POLL_MS = 100                   # random runs: how often to check the catcher is idle (ms)
 
 
 def estimate_travel_time(steps, vmax):
@@ -86,6 +92,20 @@ def estimate_travel_time(steps, vmax):
 
 def ball_path_point(shot, t_rel):
     return shot['p0'] + shot['v0'] * t_rel + 0.5 * np.array([0.0, 0.0, -GRAVITY]) * t_rel * t_rel
+
+
+def first_touch_time(shot, catcher_x_m):
+    """Time after launch when the ball first touches the catcher box, or None (same contact rule as catch_result)."""
+    r = BALL_RADIUS_M
+    hx = CATCHER_LENGTH_MM / 2000.0 + r
+    hy = CATCHER_WIDTH_MM / 2000.0 + r
+    z_lo = FLOOR_Z_M - r
+    z_hi = BUCKET_RIM_Z_M + r
+    for t in np.linspace(0.0, shot['T'], 600):
+        p = ball_path_point(shot, t)
+        if abs(p[0] - catcher_x_m) <= hx and abs(p[1]) <= hy and z_lo <= p[2] <= z_hi:
+            return float(t)
+    return None
 
 
 def catch_result(shot, catcher_x_m):
@@ -323,6 +343,9 @@ class Vision:
         self.cam_matched = mujoco.MjvCamera(); mujoco.mjv_defaultFreeCamera(self.model, self.cam_matched)
         self.lp = LivePose()
         self.catcher_shift = np.zeros(2)
+        self.hud_lines = []           # text lines for the HUD on the camera view
+        self.overlay_alpha = 0.0      # 0 = camera view only; above 0 the MuJoCo view is blended over it
+        self.last_twin_full = None    # full-size MuJoCo render (BGR), aligned with the camera frame
         self.trail = deque(maxlen=400)   # (time, ball position) reached so far in this throw
         self.last_shift = None
         self.has_matched = False
@@ -478,6 +501,7 @@ class Vision:
                     draw_catcher_box(img, self.lp, raw_mm, self.catcher_shift)
                 if ball_in_view and ball_draw is not None:
                     draw_ball_box(img, self.lp, ball_draw)
+            self.last_twin_full = img
             # Drawing above used BGR; the GUI shows RGB, so convert back here
             self.last_twin = cv2.cvtColor(cv2.resize(img, (DISPLAY_W, DISPLAY_H), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB)
             r1 = time.perf_counter()
@@ -510,7 +534,13 @@ class Vision:
         status = (f'pose {"OK" if tracked else "LOST"} RMS {self.lp.rms or 0:.2f}px  '
                   f'carriage {"%.0f mm (camera)" % self.cam_mm if self.cam_mm is not None else "%s" % ("%.0f mm" % self.position_mm if self.position_mm is not None else "unknown")}')
         cv2.putText(vis, status, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
-        cam_rgb = cv2.cvtColor(cv2.resize(vis, (DISPLAY_W, DISPLAY_H), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB)
+        for i, line in enumerate(self.hud_lines):
+            cv2.putText(vis, line, (10, 60 + 24 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 4)
+            cv2.putText(vis, line, (10, 60 + 24 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
+        view = vis
+        if self.overlay_alpha > 0 and tracked and self.last_twin_full is not None and self.last_twin_full.shape == vis.shape:
+            view = cv2.addWeighted(vis, 1.0 - self.overlay_alpha, self.last_twin_full, self.overlay_alpha, 0)
+        cam_rgb = cv2.cvtColor(cv2.resize(view, (DISPLAY_W, DISPLAY_H), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB)
 
         t2 = time.perf_counter()
         with self.state_lock:
@@ -569,6 +599,12 @@ class App:
         self.trials = tk.StringVar(value='10')
         self.auto = None                               # state of a random run
         self.auto_text = tk.StringVar(value='Random run: idle')
+        self.throw_count = 0          # trail number of the throws so far
+        self.trail_rows = []          # the trail of the current throw: time, ball position, catcher positions
+        self.throw_log = []           # one summary row per finished throw
+        self.hud_on = tk.BooleanVar(value=True)
+        self.overlay_on = tk.BooleanVar(value=False)
+        self.overlay_pct = tk.StringVar(value='35')
         self.throw_x = tk.StringVar(value='216')
         self.throw_text = tk.StringVar(value='Throw: none')
         self.position = tk.StringVar(value='Unknown'); self.speed = tk.StringVar(value='0')
@@ -622,6 +658,11 @@ class App:
         ttk.Button(settings, text='Calibrate HOME → END', command=self.calibrate).pack(side='left', padx=10)
         ttk.Button(settings, text='Enable autonomous input', command=self.toggle_auto).pack(side='left')
 
+        live = ttk.LabelFrame(root, text='Live view', padding=6); live.pack(fill='x', padx=12, pady=2)
+        ttk.Checkbutton(live, text='Predictive HUD on camera view', variable=self.hud_on).pack(side='left', padx=8)
+        ttk.Checkbutton(live, text='Overlay MuJoCo on camera view', variable=self.overlay_on).pack(side='left', padx=8)
+        ttk.Label(live, text='Overlay strength (%):').pack(side='left', padx=(12, 0))
+        ttk.Entry(live, textvariable=self.overlay_pct, width=5).pack(side='left', padx=4)
         info = ttk.LabelFrame(root, text='Live status', padding=10); info.pack(fill='x', padx=12, pady=6)
         self.labels = {}
         for name in ('END LIMIT D2', 'HOME LIMIT D3', 'PHYSICAL E-STOP A1', 'SOFTWARE E-STOP', 'MOTOR', 'CAMERA POSE', 'CALIBRATION'):
@@ -780,7 +821,12 @@ class App:
             self.send(f'M {delta}')
         # Launch now, or after the catcher has moved (if 'Move catcher before launch' is ticked)
         t0 = time.monotonic() + ((est + LAUNCH_MARGIN_S) if self.prepos.get() else 0.0)
-        self.shot = dict(t0=t0, T=T, landing_mm=landing_mm, est=est, p0=p0, v0=v0)
+        self.throw_count += 1
+        self.shot = dict(t0=t0, T=T, landing_mm=landing_mm, est=est, p0=p0, v0=v0, no=self.throw_count,
+                         move_t0=time.monotonic(), move_t1=None, move_seen=False)
+        if steps <= 2:
+            self.shot['move_t1'] = self.shot['move_t0']      # the catcher is already in place
+        self.trail_rows = []
         if self.vision:
             with self.vision.state_lock:
                 self.vision.ball_shot = self.shot
@@ -815,7 +861,7 @@ class App:
             return
         t = self.telemetry
         if self.shot is not None or (t and t.get('running')) or self.goto_pulses is not None:
-            self.root.after(200, self._auto_next)          # wait until the previous throw has finished
+            self.root.after(AUTO_POLL_MS, self._auto_next)  # wait until the previous throw has finished
             return
         if not t or not t.get('known'):
             self.auto_text.set('Random run stopped: position not known (run HOME then END)')
@@ -840,7 +886,144 @@ class App:
             a['missed'] += 1
         done = a['total'] - a['left']
         self.auto_text.set(f"Random run: {done}/{a['total']} done, {a['caught']} caught, {a['missed']} missed")
-        self.root.after(1000, self._auto_next)             # short pause, then the next throw
+        self.root.after(AUTO_PAUSE_MS, self._auto_next)    # short pause, then the next throw
+
+    def _record_trail(self, now):
+        """Record one row of the trail while the ball is in flight."""
+        s = self.shot
+        if s is None or now < s['t0'] or now - s['t0'] > s['T']:
+            return
+        t_rel = now - s['t0']
+        p = ball_path_point(s, t_rel)
+        cam = self.vision.cam_mm if self.vision else None
+        t = self.telemetry or {}
+        board = t.get('pulses', 0) * TRAVEL_MM / FULL_PULSES if t else None
+        self.trail_rows.append([
+            round(t_rel, 3), round(float(p[0]), 4), round(float(p[1]), 4), round(float(p[2]), 4),
+            None if cam is None else round(float(cam), 2),
+            None if board is None else round(float(board), 2),
+        ])
+
+    def _save_throw_log(self, s, ok, why, catcher_mm, pulse_mm, cam_mm, err, was_random):
+        """Rewrite throw_log.xlsx after every throw: one row per throw, plus the trail of the last throw."""
+        try:
+            from openpyxl import Workbook
+            from openpyxl.styles import PatternFill
+        except ImportError:
+            self.last_msg.set('Excel log needs openpyxl (pip install openpyxl)')
+            return
+        touch = None
+        if ok and catcher_mm is not None:
+            touch = first_touch_time(s, BUCKET_X_HOME_M + catcher_mm / 1000.0)
+        travel = (s['move_t1'] - s['move_t0']) if s.get('move_t1') is not None else None
+        self.throw_log.append([
+            s['no'], round(s['landing_mm'], 1), round(s['T'], 2),
+            'yes' if was_random else 'no',
+            'CAUGHT' if ok else 'MISSED',
+            None if touch is None else round(touch, 3),
+            None if travel is None else round(travel, 2),
+            round(abs(err), 1), round(err, 1),
+            None if cam_mm is None else round(cam_mm, 1),
+            None if pulse_mm is None else round(pulse_mm, 1),
+            why,
+        ])
+        wb = Workbook()
+        ws = wb.active
+        ws.title = 'Trials'
+        ws.append(['trail_no', 'landing_mm', 'flight_s', 'random_run', 'result', 'catch_time_s', 'travel_time_s',
+                   'catch_distance_mm', 'offset_mm', 'camera_catcher_mm', 'board_catcher_mm', 'reason'])
+        green = PatternFill('solid', fgColor='C6EFCE')
+        red = PatternFill('solid', fgColor='FFC7CE')
+        for row in self.throw_log:
+            ws.append(row)
+            ws.cell(row=ws.max_row, column=5).fill = green if row[4] == 'CAUGHT' else red
+        ws.freeze_panes = 'A2'
+        ws2 = wb.create_sheet('Trail (last throw)')
+        ws2.append(['time_s', 'ball_x_m', 'ball_y_m', 'ball_z_m', 'camera_catcher_mm', 'board_catcher_mm'])
+        for row in self.trail_rows:
+            ws2.append(row)
+        try:
+            wb.save(XLSX_PATH)
+        except PermissionError:
+            self.last_msg.set('Could not write throw_log.xlsx: close it in Excel and try again')
+
+    def _push_live_view(self):
+        """Send the HUD lines and the overlay strength to the vision thread."""
+        if not self.vision:
+            return
+        try:
+            pct = float(self.overlay_pct.get())
+        except ValueError:
+            pct = 0.0
+        lines = self._hud_lines() if self.hud_on.get() else []
+        alpha = max(0.0, min(100.0, pct)) / 100.0 if self.overlay_on.get() else 0.0
+        with self.vision.state_lock:
+            self.vision.hud_lines = lines
+            self.vision.overlay_alpha = alpha
+
+    def _hud_lines(self):
+        s = self.shot
+        if s is None:
+            return []
+        now = time.monotonic()
+        t = self.telemetry or {}
+        if now < s['t0']:
+            remaining = s['T']
+            head = f"Launch in {s['t0'] - now:.1f} s"
+        else:
+            remaining = max(0.0, s['t0'] + s['T'] - now)
+            head = f"Flight left {remaining:.2f} s"
+        cur = t.get('pulses', 0) * TRAVEL_MM / FULL_PULSES if t else s['landing_mm']
+        steps = abs(s['landing_mm'] - cur) * FULL_PULSES / TRAVEL_MM
+        arrival = estimate_travel_time(steps, t.get('freq', 3000)) if steps > 2 else 0.0
+        prob, sigma = self._catch_probability(s, cur, arrival, remaining)
+        timing = 'in time' if arrival <= remaining else 'LATE'
+        lines = [
+            f"Predicted landing {s['landing_mm']:.0f} mm   interception zone {s['landing_mm'] - ZONE_HALF_MM:.0f}..{s['landing_mm'] + ZONE_HALF_MM:.0f} mm",
+            f"{head}   catcher arrival {arrival:.2f} s ({timing})",
+        ]
+        if prob is None:
+            lines.append('Catch probability: measuring...')
+        else:
+            lines.append(f"Catch probability {prob * 100:.0f}%   (measured uncertainty sigma {sigma:.1f} mm)")
+        return lines
+
+    def _catch_probability(self, s, cur_mm, arrival_s, remaining_s):
+        """Chance the ball touches the catcher, from the measured spread of the catcher position.
+
+        sigma combines: the frame-to-frame noise of the camera position, the camera-vs-board disagreement,
+        and the position change expected from the timing uncertainty. Returns (probability, sigma_mm) or (None, None).
+        """
+        v = self.vision
+        if v is None or cur_mm is None:
+            return None, None
+        now = time.monotonic()
+        with v.state_lock:
+            cam = [(tt, mm) for (tt, mm) in v.cam_hist if now - tt <= 1.0]
+        pulses = [(tt, mm) for (tt, mm, _r) in self.pos_hist if now - tt <= 2.0]
+        if len(cam) < 6:
+            return None, None
+        tc = np.array([a for a, _ in cam])
+        mc = np.array([b for _, b in cam])
+        coef = np.polyfit(tc - tc[-1], mc, 1)
+        sigma_meas = float(np.std(mc - np.polyval(coef, tc - tc[-1])))
+        speed = abs(float(coef[0]))                       # mm per second
+        sigma_bias = 0.0
+        if len(pulses) >= 6:
+            pt = np.array([a for a, _ in pulses])
+            pm = np.array([b for _, b in pulses])
+            diffs = [mm - float(np.interp(tt, pt, pm)) for tt, mm in cam if pt[0] <= tt <= pt[-1]]
+            if len(diffs) >= 5:
+                sigma_bias = float(np.std(diffs))
+        sigma_timing = speed * LATENCY_SD_S
+        sigma = max(0.5, math.sqrt(sigma_meas ** 2 + sigma_bias ** 2 + sigma_timing ** 2))
+        if arrival_s <= 0 or arrival_s <= remaining_s:
+            mu = 0.0                                       # the catcher is in place before impact
+        else:
+            mu = (cur_mm - s['landing_mm']) * (1.0 - remaining_s / arrival_s)
+        k = sigma * math.sqrt(2.0)
+        prob = 0.5 * (math.erf((ZONE_HALF_MM - mu) / k) - math.erf((-ZONE_HALF_MM - mu) / k))
+        return prob, sigma
 
     def evaluate_shot(self):
         """Judge the catch at impact time. Uses the camera carriage position if available, else the board's."""
@@ -878,6 +1061,7 @@ class App:
             text += f'  [board {pulse_mm:.1f} mm, camera {cam_mm:.1f} mm]'
         self.throw_text.set(text)
         self.last_msg.set(text)
+        self._save_throw_log(s, ok, why, catcher_mm, pulse_mm, cam_mm, err, self.auto is not None)
         self._auto_result(ok)
 
     def start_vision(self):
@@ -949,6 +1133,12 @@ class App:
             self.set_light('MOTOR', t['running'], 'RUNNING' if t['running'] else 'IDLE')
             self.speed.set(f"{t['current']:.0f} / {t['freq']} pulses/s")
             self.handle_cal()
+            sh = self.shot
+            if sh is not None and sh.get('move_t1') is None:
+                if t['running']:
+                    sh['move_seen'] = True
+                elif sh.get('move_seen'):
+                    sh['move_t1'] = time.monotonic()
             if t['known']:
                 self.pos_hist.append((time.monotonic(), t['pulses'] * TRAVEL_MM / FULL_PULSES, t['running']))
             if self.goto_pulses is not None:
@@ -962,6 +1152,8 @@ class App:
         now = time.monotonic()
         if now-self.last_poll > TELEM_POLL_S and self.link.port:
             self.link.send('TELEM'); self.last_poll = now
+        self._record_trail(now)
+        self._push_live_view()
         if self.shot is not None and now >= self.shot['t0'] + self.shot['T'] + SHOT_TAIL_S:
             self.evaluate_shot()
         if self.vision_error:
