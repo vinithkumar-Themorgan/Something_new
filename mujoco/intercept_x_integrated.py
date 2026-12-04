@@ -67,6 +67,8 @@ CATCHER_OFFSET_MM = (0.0, -89.6, -50.0)   # box bottom centre relative to marker
 CATCHER_CONTOUR_COLOR = (255, 255, 0)     # BGR: cyan
 ZONE_HALF_MM = CATCHER_LENGTH_MM / 2.0 + 20.0   # ball centre within this of the bucket centre touches the catcher (85 + 20 mm)
 LATENCY_SD_S = 0.03                              # assumed timing uncertainty of the catch command (s); not measured
+THEME_BG, THEME_PANEL, THEME_FG = '#14171f', '#1d2230', '#e6e9ef'
+THEME_ACCENT, THEME_GREEN, THEME_RED = '#4fc3f7', '#2ecc71', '#e74c3c'
 XLSX_PATH = ROOT / 'throw_log.xlsx'              # rewritten after every throw
 BALL_BOX_SCALE = 2.0                   # size of the square around the ball (1.0 = the ball's own size)
 BALL_RADIUS_M = 0.020              # ping-pong ball radius (40 mm ball)
@@ -75,7 +77,7 @@ TRAIL_S = 0.5                       # the orange line behind the ball shows this
 SIDE_HEIGHT_ABOVE_RIM_M = 0.10      # ... and this far above the rim
 LAUNCH_MARGIN_S = 0.3               # extra wait after the catcher should be in place
 SHOT_TAIL_S = 0.3                    # keep the ball drawn briefly after impact
-AUTO_PAUSE_MS = 300                  # random runs: pause between one throw and the next (ms). Lower = faster
+AUTO_PAUSE_MS = 100                 # random runs: pause between one throw and the next (ms). Lower = faster
 AUTO_POLL_MS = 100                   # random runs: how often to check the catcher is idle (ms)
 
 
@@ -599,6 +601,8 @@ class App:
         self.trials = tk.StringVar(value='10')
         self.auto = None                               # state of a random run
         self.auto_text = tk.StringVar(value='Random run: idle')
+        self.session = {'caught': 0, 'missed': 0}
+        self.score_text = tk.StringVar(value='Session: no throws yet')
         self.throw_count = 0          # trail number of the throws so far
         self.trail_rows = []          # the trail of the current throw: time, ball position, catcher positions
         self.throw_log = []           # one summary row per finished throw
@@ -611,6 +615,19 @@ class App:
         self.performance = tk.StringVar(value='Camera FPS: --  |  Vision FPS: --  |  Detect: -- ms  |  MuJoCo: -- ms  |  Render FPS: --  |  Markers: --')
         self.last_msg = tk.StringVar(value='Connect ESP32 and start camera')
 
+        style = ttk.Style(root)
+        style.theme_use('clam')
+        root.configure(bg=THEME_BG)
+        style.configure('.', background=THEME_BG, foreground=THEME_FG, fieldbackground=THEME_PANEL)
+        style.configure('TFrame', background=THEME_BG)
+        style.configure('TLabel', background=THEME_BG, foreground=THEME_FG)
+        style.configure('TLabelframe', background=THEME_BG, bordercolor=THEME_PANEL)
+        style.configure('TLabelframe.Label', background=THEME_BG, foreground=THEME_ACCENT)
+        style.configure('TButton', background=THEME_PANEL, foreground=THEME_FG, padding=6)
+        style.map('TButton', background=[('active', '#2a3144')])
+        style.configure('TCheckbutton', background=THEME_BG, foreground=THEME_FG)
+        style.configure('TEntry', fieldbackground=THEME_PANEL, foreground=THEME_FG)
+        style.configure('TCombobox', fieldbackground=THEME_PANEL, foreground=THEME_FG)
         top = ttk.Frame(root, padding=8); top.pack(fill='x')
         ttk.Label(top, text='INTERCEPT-X', font=('Segoe UI', 22, 'bold')).pack(side='left', padx=10)
         self.ports = ttk.Combobox(top, width=16, values=self.port_names()); self.ports.pack(side='left', padx=5)
@@ -619,6 +636,9 @@ class App:
         ttk.Button(top, text='Disconnect', command=self.disconnect).pack(side='left', padx=5)
         ttk.Button(top, text='Start camera + MuJoCo', command=self.start_vision).pack(side='left', padx=8)
         ttk.Label(top, textvariable=self.status, font=('Segoe UI', 11, 'bold')).pack(side='right')
+        self.banner = tk.Label(top, textvariable=self.score_text, font=('Segoe UI', 11, 'bold'),
+                               bg=THEME_PANEL, fg=THEME_FG, padx=12, pady=4)
+        self.banner.pack(side='right', padx=12)
 
         controls = ttk.LabelFrame(root, text='Motor control', padding=10); controls.pack(fill='x', padx=12, pady=4)
         for name, cmd in [('◀ Reverse', lambda: self.move(-1)), ('Forward ▶', lambda: self.move(1)), ('HOME', lambda: self.send('HOME')), ('END', lambda: self.send('END')), ('STOP', lambda: self.stop_all())]:
@@ -947,6 +967,17 @@ class App:
         except PermissionError:
             self.last_msg.set('Could not write throw_log.xlsx: close it in Excel and try again')
 
+    def _score(self, ok):
+        """Update the session score banner (green after a catch, red after a miss)."""
+        if ok:
+            self.session['caught'] += 1
+        else:
+            self.session['missed'] += 1
+        c, m = self.session['caught'], self.session['missed']
+        n = c + m
+        self.score_text.set(f"Session: {c} caught / {m} missed  ({100 * c / n:.0f}%)")
+        self.banner.configure(fg=THEME_GREEN if ok else THEME_RED)
+
     def _push_live_view(self):
         """Send the HUD lines and the overlay strength to the vision thread."""
         if not self.vision:
@@ -1061,6 +1092,7 @@ class App:
             text += f'  [board {pulse_mm:.1f} mm, camera {cam_mm:.1f} mm]'
         self.throw_text.set(text)
         self.last_msg.set(text)
+        self._score(ok)
         self._save_throw_log(s, ok, why, catcher_mm, pulse_mm, cam_mm, err, self.auto is not None)
         self._auto_result(ok)
 
